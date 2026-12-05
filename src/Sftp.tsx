@@ -128,6 +128,17 @@ function Sftp({
   const queueRef = useRef(queue);
   queueRef.current = queue;
   const actionBusy = useRef(false);
+  const drag = useRef<{
+    pointerId: number;
+    pane: number;
+    entry: FileEntry;
+    endpoint: Endpoint;
+    x: number;
+    y: number;
+    moved: boolean;
+  } | null>(null);
+  const suppressClick = useRef(false);
+  const [dragging, setDragging] = useState(false);
   const [actionPending, setActionPending] = useState(false);
   const dropRef = useRef<(i: number, paths: string[]) => Promise<void>>(
     async () => {},
@@ -142,16 +153,38 @@ function Sftp({
     );
     setPanes(paneRef.current);
   };
-  async function load(i: number, endpoint = paneRef.current[i].endpoint) {
+  async function load(
+    i: number,
+    endpoint = paneRef.current[i].endpoint,
+    localPath?: string,
+  ) {
     if (!endpoint.connection || !live.current) return;
     const epoch = ++epochs.current[i];
     patch(i, { loading: true, error: "", endpoint, entries: [], selected: [] });
     setContext(null);
     setPaths((a) => a.map((p, n) => (n === i ? endpoint.path : p)));
     try {
+      let fileName: string | null = null;
+      if (endpoint.connection === "local" && localPath !== undefined) {
+        const location = await call<{ path: string; fileName: string | null }>(
+          "file_local_location",
+          { path: localPath },
+        );
+        if (!live.current || epochs.current[i] !== epoch) return;
+        endpoint = { connection: "local", path: location.path };
+        fileName = location.fileName;
+        patch(i, { endpoint });
+        setPaths((a) => a.map((p, n) => (n === i ? endpoint.path : p)));
+      }
       const entries = await call<FileEntry[]>("file_list", { endpoint });
       if (live.current && epochs.current[i] === epoch)
-        patch(i, { entries, loading: false });
+        patch(i, {
+          entries,
+          loading: false,
+          selected: entries
+            .filter((e) => e.name === fileName)
+            .map((e) => e.path),
+        });
     } catch (e) {
       if (live.current && epochs.current[i] === epoch)
         patch(i, { error: errorText(e), loading: false });
@@ -169,7 +202,14 @@ function Sftp({
   }, [visible, openRequest?.key]);
   useEffect(() => {
     setContext(null);
+    drag.current = null;
+    setDragging(false);
   }, [visible, hosts, paths]);
+  useEffect(() => {
+    const cancelDrag = () => { drag.current = null; setDragging(false); };
+    window.addEventListener("blur", cancelDrag);
+    return () => window.removeEventListener("blur", cancelDrag);
+  }, []);
   useEffect(() => {
     live.current = true;
     return () => {
@@ -412,6 +452,15 @@ function Sftp({
       paneRef.current[1 - i].endpoint.path === dest.endpoint.path
     )
       await load(1 - i);
+  }
+  function copyUnavailable(i: number) {
+    const source = paneRef.current[i],
+      dest = paneRef.current[1 - i];
+    if (!dest.endpoint.connection)
+      return tr("Connect the destination panel first.");
+    if (source.loading || source.error || dest.loading || dest.error)
+      return tr("Wait for both directories to load successfully.");
+    return "";
   }
   dropRef.current = async (i, paths) => {
     const pane = paneRef.current[i];
@@ -666,7 +715,62 @@ function Sftp({
     });
   }
   return (
-    <div className="sftp-page">
+    <div className="sftp-page" data-dragging={dragging || undefined}
+      onPointerMove={(ev) => {
+        const current = drag.current;
+        if (
+          current?.pointerId === ev.pointerId &&
+          !current.moved &&
+          Math.hypot(
+            ev.clientX - current.x,
+            ev.clientY - current.y,
+          ) >= 5
+        ) {
+          ev.currentTarget.setPointerCapture(ev.pointerId);
+          current.moved = true;
+          setDragging(true);
+        }
+      }}
+      onPointerUp={(ev) => {
+        const current = drag.current;
+        drag.current = null;
+        setDragging(false);
+        if (
+          !current ||
+          current.pointerId !== ev.pointerId ||
+          !current.moved
+        )
+          return;
+        suppressClick.current = true;
+        const target = document
+          .elementFromPoint(ev.clientX, ev.clientY)
+          ?.closest<HTMLElement>("[data-file-pane]");
+        const source = paneRef.current[current.pane];
+        if (
+          live.current &&
+          visibleRef.current &&
+          target &&
+          Number(target.dataset.filePane) !== current.pane &&
+          source.endpoint.connection ===
+            current.endpoint.connection &&
+          source.endpoint.path === current.endpoint.path
+        )
+          void transfer(
+            current.pane,
+            source.selected.includes(current.entry.path)
+              ? undefined
+              : [current.entry],
+          );
+      }}
+      onPointerCancel={() => {
+        drag.current = null;
+        setDragging(false);
+      }}
+      onLostPointerCapture={() => {
+        drag.current = null;
+        setDragging(false);
+      }}
+    >
       {context && (
         <ContextMenu
           position={context.position}
@@ -733,30 +837,7 @@ function Sftp({
       ))}
       <div className="sftp-panels">
         {panes.map((p, i) => (
-          <section
-            className="file-pane"
-            data-file-pane={i}
-            key={i}
-            onDragOver={(e) => e.preventDefault()}
-            onDrop={(e) => {
-              e.preventDefault();
-              const raw = e.dataTransfer.getData("application/termterm");
-              if (raw) {
-                try {
-                  const data = JSON.parse(raw) as {
-                    pane: number;
-                    path: string;
-                  };
-                  if (data.pane !== i) {
-                    const entry = panes[data.pane].entries.find(
-                      (f) => f.path === data.path,
-                    );
-                    if (entry) void transfer(data.pane, [entry]);
-                  }
-                } catch {}
-              }
-            }}
-          >
+          <section className="file-pane" data-file-pane={i} key={i}>
             <header>
               {hosts[i] === "local" ? (
                 <HardDrive size={17} />
@@ -787,20 +868,24 @@ function Sftp({
                 disabled={!p.endpoint.connection}
                 onClick={() => {
                   const path =
-                    p.endpoint.path
-                      .replace(/[\\/]$/, "")
-                      .split(/[\\/]/)
-                      .slice(0, -1)
-                      .join(
-                        p.endpoint.connection === "local" &&
-                          /^(?:[A-Za-z]:|\\\\)/.test(p.endpoint.path)
+                    p.endpoint.connection === "local" &&
+                    (/^[A-Za-z]:[\\/]?$/.test(p.endpoint.path) ||
+                      /^\\\\[^\\/]+[\\/][^\\/]+[\\/]?$/.test(p.endpoint.path))
+                      ? p.endpoint.path
+                      : p.endpoint.path
+                          .replace(/[\\/]$/, "")
+                          .split(/[\\/]/)
+                          .slice(0, -1)
+                          .join(
+                            p.endpoint.connection === "local" &&
+                              /^(?:[A-Za-z]:|\\\\)/.test(p.endpoint.path)
+                              ? "\\"
+                              : "/",
+                          ) +
+                        (p.endpoint.connection === "local" &&
+                        /^[A-Za-z]:/.test(p.endpoint.path)
                           ? "\\"
-                          : "/",
-                      ) +
-                    (p.endpoint.connection === "local" &&
-                    /^[A-Za-z]:/.test(p.endpoint.path)
-                      ? "\\"
-                      : "");
+                          : "");
                   void load(i, { ...p.endpoint, path: path || "/" });
                 }}
               >
@@ -817,7 +902,11 @@ function Sftp({
                 }
                 onKeyDown={(e) => {
                   if (e.key === "Enter")
-                    void load(i, { ...p.endpoint, path: paths[i] });
+                    void load(
+                      i,
+                      { ...p.endpoint, path: paths[i] },
+                      p.endpoint.connection === "local" ? paths[i] : undefined,
+                    );
                 }}
               />
               {p.endpoint.connection === "local" && (
@@ -853,10 +942,22 @@ function Sftp({
                 <FolderPlus size={15} />
                 {tr("New folder")}
               </button>
+              <button
+                className="text-btn"
+                disabled={!p.selected.length || !!copyUnavailable(i)}
+                title={copyUnavailable(i) || undefined}
+                onClick={() => void transfer(i)}
+              >
+                {i ? <ArrowLeft size={15} /> : <ArrowRight size={15} />}
+                {tr(i ? "Copy to left panel" : "Copy to right panel")}
+              </button>
               <span>
                 {p.entries.length} {tr("items")}
               </span>
             </div>
+            {copyUnavailable(i) && (
+              <div className="file-transfer-hint">{copyUnavailable(i)}</div>
+            )}
             <div className="file-columns">
               <span>{tr("Name")}</span>
               <span>{tr("Size")}</span>
@@ -901,14 +1002,24 @@ function Sftp({
                         "file-row " +
                         (p.selected.includes(e.path) ? "selected" : "")
                       }
-                      draggable
-                      onDragStart={(ev) =>
-                        ev.dataTransfer.setData(
-                          "application/termterm",
-                          JSON.stringify({ pane: i, path: e.path }),
-                        )
-                      }
-                      onClick={(ev) =>
+                      onPointerDown={(ev) => {
+                        if (ev.button !== 0 || !ev.isPrimary || ev.pointerType === "touch") return;
+                        suppressClick.current = false;
+                        drag.current = {
+                          pointerId: ev.pointerId,
+                          pane: i,
+                          entry: e,
+                          endpoint: { ...p.endpoint },
+                          x: ev.clientX,
+                          y: ev.clientY,
+                          moved: false,
+                        };
+                      }}
+                      onClick={(ev) => {
+                        if (suppressClick.current) {
+                          suppressClick.current = false;
+                          return;
+                        }
                         patch(i, {
                           selected:
                             ev.ctrlKey || ev.metaKey
@@ -916,8 +1027,8 @@ function Sftp({
                                 ? p.selected.filter((x) => x !== e.path)
                                 : [...p.selected, e.path]
                               : [e.path],
-                        })
-                      }
+                        });
+                      }}
                       onDoubleClick={() => {
                         if (e.directory)
                           void load(i, { ...p.endpoint, path: e.path });

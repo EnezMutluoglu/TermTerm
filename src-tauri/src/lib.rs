@@ -141,6 +141,7 @@ pub fn run() {
             sftp_connect,
             sftp_disconnect,
             file_list,
+            file_local_location,
             file_action,
             file_edit,
             file_edit_save,

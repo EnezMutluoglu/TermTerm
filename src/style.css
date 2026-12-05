@@ -1747,6 +1747,12 @@ kbd {
   font-size: 10px;
   color: var(--muted);
 }
+.file-transfer-hint {
+  padding: 6px 12px;
+  color: var(--muted);
+  font-size: 10px;
+}
+.sftp-page[data-dragging] .file-list { cursor: grabbing; }
 .file-columns {
   display: grid;
   grid-template-columns: 1fr 75px 85px;
@@ -1764,6 +1770,8 @@ kbd {
   overflow: auto;
 }
 .file-row {
+  user-select: none;
+  touch-action: pan-y;
   display: grid;
   grid-template-columns: minmax(80px, 1fr) 75px 85px;
   align-items: center;

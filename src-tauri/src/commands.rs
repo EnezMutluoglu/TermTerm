@@ -651,6 +651,10 @@ pub async fn file_edit_save(
         .map_err(err)
 }
 #[tauri::command]
+pub async fn file_local_location(path: String) -> Api<files::LocalLocation> {
+    files::local_location(&path).await.map_err(err)
+}
+#[tauri::command]
 pub async fn file_list(
     state: State<'_, Shared>,
     endpoint: files::Endpoint,

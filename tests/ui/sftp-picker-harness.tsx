@@ -20,12 +20,24 @@ w.__TAURI_INTERNALS__ = {
   invoke: async (command: string, args: any = {}) => {
     w.calls.push({ command, ...args });
     if (command === "plugin:event|listen") {const id=++sequence;listeners.set(id,{event:args.event,handler:args.handler});return id;}
+    if (command === "file_local_location") {
+      if (args.path.includes("missing")) throw Error("Path does not exist");
+      const path = args.path.replace(/^"(.*)"$/, "$1");
+      return /file\.txt$/.test(path)
+        ? { path: path.replace(/[\\/]file\.txt$/, ""), fileName: "local.txt" }
+        : { path, fileName: null };
+    }
+    if (command === "file_transfer") {
+      if (w.transferFailure) throw Error(w.transferFailure);
+      return 42;
+    }
     if (command === "file_list") {
       if (args.endpoint.path === "/denied") throw Error("Permission denied");
       if (args.endpoint.path === "/pending")
         await new Promise((resolve) => {
           w.releaseDirectory = resolve;
         });
+      if (w.entries?.[args.endpoint.path]) return w.entries[args.endpoint.path];
       return [
         {
           name: args.endpoint.connection + ".txt",

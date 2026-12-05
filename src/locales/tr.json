@@ -1,4 +1,6 @@
 {
+  "Copy to left panel": "Sol panele kopyala",
+  "Copy to right panel": "Sağ panele kopyala",
   "SFTP connection closed. Reconnect to continue.": "SFTP bağlantısı kapandı. Devam etmek için yeniden bağlanın.",
   "Connect to {name}": "{name} sunucusuna bağlan",
   "Choose SFTP host": "SFTP sunucusu seç",

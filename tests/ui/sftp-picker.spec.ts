@@ -1,6 +1,186 @@
 import { test, expect } from "@playwright/test";
+async function choose(page: any, side: number, name: string) {
+  await page
+    .locator(`[data-file-pane="${side}"]`)
+    .getByRole("button", {
+      name: side ? "Right connection" : "Left connection",
+      exact: true,
+    })
+    .click();
+  await page
+    .getByRole(name === "local" ? "dialog" : "region", name === "local" ? {} : { name: "Hosts in this folder" })
+    .getByRole("button", {
+      name: name === "local" ? "Local computer" : `Connect to ${name}`,
+      exact: true,
+    })
+    .click();
+}
+async function dragRow(page: any, from: number, to: number) {
+  const source = await page
+    .locator(`[data-file-pane="${from}"] .file-row`)
+    .first()
+    .boundingBox();
+  const dest = await page
+    .locator(`[data-file-pane="${to}"] .file-list`)
+    .boundingBox();
+  await page.mouse.move(source.x + 60, source.y + source.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(dest.x + 60, dest.y + dest.height / 2, { steps: 10 });
+  await page.mouse.up();
+}
 test.beforeEach(async ({ page }) => {
   await page.goto("/tests/ui/sftp-picker-harness.html");
+});
+
+test("pasted Windows file paths select a file and copy in either pane direction", async ({
+  page,
+}) => {
+  await choose(page, 1, "Kök makine");
+  const left = page.locator('[data-file-pane="0"]');
+  await left
+    .getByRole("textbox", { name: "Left path" })
+    .fill('"C:/test/file.txt"');
+  await left.getByRole("textbox", { name: "Left path" }).press("Enter");
+  await expect(left.getByRole("textbox", { name: "Left path" })).toHaveValue(
+    "C:/test",
+  );
+  await expect(left.locator(".file-row")).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await left.getByRole("button", { name: "Copy to right panel" }).click();
+  await expect(page.locator(".transfer-row")).toHaveCount(1);
+  await choose(page, 0, "Kök makine");
+  await choose(page, 1, "local");
+  const right = page.locator('[data-file-pane="1"]');
+  await right.locator(".file-row").click();
+  await right.getByRole("button", { name: "Copy to left panel" }).click();
+  const transfers = await page.evaluate(() =>
+    (window as any).calls.filter((c: any) => c.command === "file_transfer"),
+  );
+  expect(transfers).toHaveLength(2);
+  for (const t of transfers) {
+    expect(t.source).toEqual({ connection: "local", path: "C:/test/file.txt" });
+    expect(t.dest.connection).not.toBe("local");
+    expect(t.dest.path).toBe("/home/test/local.txt");
+  }
+});
+
+test("row pointer drags copy both pane directions and report transfer failures", async ({
+  page,
+}) => {
+  await choose(page, 1, "Kök makine");
+  await dragRow(page, 0, 1);
+  await expect(page.locator(".transfer-row")).toHaveCount(1);
+  await choose(page, 0, "Kök makine");
+  await choose(page, 1, "local");
+  await page.evaluate(() => {
+    (window as any).transferFailure = "Permission denied";
+  });
+  await dragRow(page, 1, 0);
+  await expect(page.locator(".transfer-row")).toHaveCount(2);
+  await expect(page.locator(".transfer-row").last()).toContainText(
+    "Permission denied",
+  );
+});
+
+test("copy control explains an unavailable target and bad local paths remain visible", async ({
+  page,
+}) => {
+  const left = page.locator('[data-file-pane="0"]');
+  await left.locator(".file-row").click();
+  await expect(
+    left.getByRole("button", { name: "Copy to right panel" }),
+  ).toBeDisabled();
+  await expect(left).toContainText("Connect the destination panel first.");
+  await left
+    .getByRole("textbox", { name: "Left path" })
+    .fill("C:/missing/file.txt");
+  await left.getByRole("textbox", { name: "Left path" }).press("Enter");
+  await expect(left).toContainText("Path does not exist");
+  await expect(left.locator(".file-row")).toHaveCount(0);
+});
+
+test("native file drops use physical coordinates and the chosen pane", async ({ page }) => {
+  await choose(page, 0, "Kök makine");
+  await choose(page, 1, "local");
+  const target = await page.locator('[data-file-pane="0"] .file-list').boundingBox();
+  await page.evaluate(({ x, y }) => {
+    Object.defineProperty(window, "devicePixelRatio", { configurable: true, value: 2 });
+    (window as any).emitEvent("tauri://drag-drop", {
+      paths: ["C:\\Users\\test\\İstanbul report.txt"], position: { x: x * 2, y: y * 2 },
+    });
+  }, { x: target!.x + 60, y: target!.y + 20 });
+  await expect(page.locator(".transfer-row")).toHaveCount(1);
+  const call = await page.evaluate(() => (window as any).calls.find((c: any) => c.command === "file_transfer"));
+  expect(call.source).toEqual({ connection: "local", path: "C:\\Users\\test\\İstanbul report.txt" });
+  expect(call.dest.path).toBe("/home/test/İstanbul report.txt");
+});
+
+test("pointer drag preserves multiselect, downloads and remote-to-remote copies", async ({ page }) => {
+  await page.evaluate(() => { (window as any).entries = { "C:/test": [
+    { name: "one.txt", path: "C:/test/one.txt", directory: false, size: 1 },
+    { name: "two.txt", path: "C:/test/two.txt", directory: false, size: 2 },
+  ] }; });
+  await page.locator('[data-file-pane="0"]').getByRole("button", { name: "Refresh directory" }).click();
+  await choose(page, 1, "Kök makine");
+  const rows = page.locator('[data-file-pane="0"] .file-row');
+  await rows.nth(0).click();
+  await rows.nth(1).click({ modifiers: ["Control"] });
+  await dragRow(page, 0, 1);
+  await expect(page.locator(".transfer-row")).toHaveCount(2);
+  await dragRow(page, 1, 0);
+  await expect(page.locator(".transfer-row")).toHaveCount(3);
+  await choose(page, 0, "Kök makine");
+  await dragRow(page, 0, 1);
+  await expect(page.locator(".transfer-row")).toHaveCount(4);
+  const calls = await page.evaluate(() => (window as any).calls.filter((c: any) => c.command === "file_transfer"));
+  expect(calls.slice(0, 2).map((c: any) => c.source.path)).toEqual(["C:/test/one.txt", "C:/test/two.txt"]);
+  expect(calls[2].dest.connection).toBe("local");
+  expect(calls[3].source.connection).not.toBe("local");
+  expect(calls[3].dest.connection).not.toBe("local");
+  expect(calls[3].source.connection).not.toBe(calls[3].dest.connection);
+});
+
+test("canceled or changed-source drags cannot enqueue, and touch rows keep vertical scrolling", async ({ page }) => {
+  await choose(page, 1, "Kök makine");
+  const row = page.locator('[data-file-pane="0"] .file-row');
+  const source = await row.boundingBox();
+  const target = await page.locator('[data-file-pane="1"] .file-list').boundingBox();
+  await page.mouse.move(source!.x + 50, source!.y + 12);
+  await page.mouse.down();
+  await page.mouse.move(target!.x + 50, target!.y + 20);
+  await row.dispatchEvent("pointercancel", { pointerId: 1 });
+  await page.mouse.up();
+  await page.mouse.move(source!.x + 50, source!.y + 12);
+  await page.mouse.down();
+  await page.locator('[aria-label="Left path"]').fill("C:/different");
+  await page.locator('[aria-label="Left path"]').press("Enter");
+  await page.mouse.move(target!.x + 50, target!.y + 20);
+  await page.mouse.up();
+  await expect(page.locator(".transfer-row")).toHaveCount(0);
+  await expect(row).toHaveCSS("touch-action", "pan-y");
+  await row.dispatchEvent("pointerdown", { pointerId: 9, pointerType: "touch", isPrimary: true, button: 0 });
+  await row.dispatchEvent("pointermove", { pointerId: 9, pointerType: "touch", clientX: target!.x + 50, clientY: target!.y + 20 });
+  await row.dispatchEvent("pointerup", { pointerId: 9, pointerType: "touch", clientX: target!.x + 50, clientY: target!.y + 20 });
+  await expect(page.locator(".transfer-row")).toHaveCount(0);
+});
+
+test("local drive and UNC roots stay at root and folders still open on double click", async ({ page }) => {
+  const left = page.locator('[data-file-pane="0"]');
+  for (const path of ["C:\\", "\\\\server\\share\\"]) {
+    await left.getByRole("textbox", { name: "Left path" }).fill(path);
+    await left.getByRole("textbox", { name: "Left path" }).press("Enter");
+    await left.getByRole("button", { name: "Parent directory" }).click();
+    await expect(left.getByRole("textbox", { name: "Left path" })).toHaveValue(path);
+  }
+  await page.evaluate(() => { (window as any).entries = { "C:/test": [
+    { name: "folder", path: "C:/test/folder", directory: true, size: 0 },
+  ] }; });
+  await left.getByRole("textbox", { name: "Left path" }).fill("C:/test");
+  await left.getByRole("textbox", { name: "Left path" }).press("Enter");
+  await left.getByRole("button", { name: "folder", exact: true }).dblclick();
+  await expect(left.getByRole("textbox", { name: "Left path" })).toHaveValue("C:/test/folder");
 });
 test("SFTP browses nested folders, searches all names and ranks successful recent hosts", async ({
   page,
@@ -110,14 +290,8 @@ test("pending or failed directories cannot receive drag/drop transfers or retain
   await expect(right.locator(".file-row")).toHaveCount(1);
   const path = right.getByRole("textbox", { name: "Right path" });
   async function drop() {
-    await right.evaluate((el) => {
-      const dataTransfer = new DataTransfer();
-      dataTransfer.setData(
-        "application/termterm",
-        JSON.stringify({ pane: 0, path: "C:/test/file.txt" }),
-      );
-      el.dispatchEvent(new DragEvent("drop", { bubbles: true, dataTransfer }));
-    });
+    await dragRow(page, 0, 1);
+    expect(await page.evaluate(() => (window as any).notice)).toBe("Wait for both directories to load successfully.");
   }
   await path.fill("/pending");
   await path.press("Enter");

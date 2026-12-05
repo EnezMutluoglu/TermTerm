@@ -25,6 +25,25 @@ pub struct Endpoint {
     pub connection: String,
     pub path: String,
 }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalLocation {
+    pub path: String,
+    pub file_name: Option<String>,
+}
+pub async fn local_location(path: &str) -> Result<LocalLocation> {
+    let path = path.strip_prefix('"').and_then(|p| p.strip_suffix('"')).unwrap_or(path);
+    let path = Path::new(path);
+    let metadata = tokio::fs::metadata(path).await?;
+    if metadata.is_dir() {
+        return Ok(LocalLocation { path: path.to_string_lossy().into(), file_name: None });
+    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    Ok(LocalLocation {
+        path: parent.to_string_lossy().into(),
+        file_name: path.file_name().map(|name| name.to_string_lossy().into()),
+    })
+}
 #[derive(Clone)]
 pub struct Edit {
     pub gate: Arc<tokio::sync::Mutex<()>>,
@@ -556,4 +575,44 @@ async fn commit_file(
         tokio::fs::remove_file(staging).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_location_selects_quoted_file_and_preserves_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("İstanbul report.txt");
+        tokio::fs::write(&file, b"disposable transfer source").await.unwrap();
+        for path in [file.to_string_lossy().into_owned(), format!("\"{}\"", file.display())] {
+            let location = local_location(&path).await.unwrap();
+            assert_eq!(Path::new(&location.path), dir.path());
+            assert_eq!(location.file_name.as_deref(), Some("İstanbul report.txt"));
+        }
+        let directory = local_location(dir.path().to_str().unwrap()).await.unwrap();
+        assert_eq!(Path::new(&directory.path), dir.path());
+        assert!(directory.file_name.is_none());
+        assert!(local_location(dir.path().join("missing").to_str().unwrap()).await.is_err());
+        assert_eq!(tokio::fs::read(file).await.unwrap(), b"disposable transfer source");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn local_location_accepts_windows_drive_root_and_both_separators() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("windows source.txt");
+        tokio::fs::write(&file, b"source").await.unwrap();
+        let source = file.to_str().unwrap();
+        for path in [source.to_string(), source.replace('\\', "/")] {
+            let location = local_location(&path).await.unwrap();
+            assert_eq!(Path::new(&location.path), dir.path());
+            assert_eq!(location.file_name.as_deref(), Some("windows source.txt"));
+        }
+        let root = &source[..3];
+        let location = local_location(root).await.unwrap();
+        assert_eq!(location.path, root);
+        assert!(location.file_name.is_none());
+    }
 }
