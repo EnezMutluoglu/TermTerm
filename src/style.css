@@ -1734,6 +1734,7 @@ kbd {
 }
 .file-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 13px;
   padding: 8px 12px;

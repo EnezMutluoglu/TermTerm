@@ -32,6 +32,194 @@ test.beforeEach(async ({ page }) => {
   await page.goto("/tests/ui/sftp-picker-harness.html");
 });
 
+test("upload chooser cancels cleanly and uploads unique files to the selected remote pane", async ({ page }) => {
+  await expect(page.getByRole("button", { name: "Upload files…" })).toHaveCount(0);
+  await choose(page, 1, "Kök makine");
+  const upload = page.getByRole("button", { name: "Upload files…" });
+  await upload.click();
+  await expect(upload).toBeEnabled();
+  expect(await page.evaluate(() => (window as any).calls.filter((c: any) => c.command === "file_transfer"))).toHaveLength(0);
+  await page.evaluate(() => { (window as any).dialogPaths = ["C:\\incoming\\one.txt", "C:\\incoming\\two.txt", "C:\\incoming\\one.txt"]; });
+  await upload.click();
+  await expect(page.locator(".transfer-row")).toHaveCount(2);
+  const calls = await page.evaluate(() => (window as any).calls);
+  expect(calls.find((c: any) => c.command === "plugin:dialog|open").options).toMatchObject({ multiple: true, directory: false });
+  const id = calls.find((c: any) => c.command === "sftp_connect").id;
+  expect(calls.filter((c: any) => c.command === "file_transfer").map((c: any) => [c.source, c.dest])).toEqual([
+    [{ connection: "local", path: "C:\\incoming\\one.txt" }, { connection: id, path: "/home/test/one.txt" }],
+    [{ connection: "local", path: "C:\\incoming\\two.txt" }, { connection: id, path: "/home/test/two.txt" }],
+  ]);
+});
+
+test("upload chooser reports dialog failure and allows retry on a compact remote left pane", async ({ page }) => {
+  await page.setViewportSize({ width: 1000, height: 760 });
+  await choose(page, 0, "Kök makine");
+  const left = page.locator('[data-file-pane="0"]');
+  const upload = left.getByRole("button", { name: "Upload files…" });
+  await page.evaluate(() => { (window as any).dialogFailure = "File chooser unavailable"; });
+  await upload.click();
+  await expect.poll(() => page.evaluate(() => (window as any).notice)).toBe("File chooser unavailable");
+  await expect(upload).toBeEnabled();
+  await page.evaluate(() => { const w = window as any; w.dialogFailure = ""; w.dialogPaths = ["C:/incoming/one.txt"]; });
+  await upload.click();
+  await expect(page.locator(".transfer-row")).toHaveCount(1);
+  expect(await left.locator(".file-actions").evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  const calls = await page.evaluate(() => (window as any).calls);
+  expect(calls.find((c: any) => c.command === "file_transfer").dest).toEqual({
+    connection: calls.find((c: any) => c.command === "sftp_connect").id, path: "/home/test/one.txt",
+  });
+});
+
+for (const change of ["navigation", "revocation"]) {
+  test(`upload chooser rejects stale destination after ${change}`, async ({ page }) => {
+    await choose(page, 1, "Kök makine");
+    await page.evaluate(() => { (window as any).deferDialog = true; });
+    await page.getByRole("button", { name: "Upload files…" }).click();
+    await expect.poll(() => page.evaluate(() => typeof (window as any).resolveDialog)).toBe("function");
+    if (change === "navigation") {
+      const path = page.getByRole("textbox", { name: "Right path" });
+      for (const directory of ["/other", "/home/test"]) {
+        await path.fill(directory);
+        await path.press("Enter");
+        await expect(page.locator('[data-file-pane="1"] .file-row')).toHaveCount(1);
+      }
+    } else {
+      await page.evaluate(() => { const w = window as any; w.emitEvent("sftp-closed", { id: w.calls.find((c: any) => c.command === "sftp_connect").id }); });
+    }
+    await page.evaluate(() => (window as any).resolveDialog(["C:\\incoming\\one.txt"]));
+    await expect.poll(() => page.evaluate(() => (window as any).notice)).toBe("The directory changed. Choose the file again.");
+    await expect(page.locator(".transfer-row")).toHaveCount(0);
+    expect(await page.evaluate(() => (window as any).calls.filter((c: any) => c.command === "file_transfer"))).toHaveLength(0);
+  });
+}
+
+test("native drops preserve local copies, explain off-target and do not duplicate active uploads", async ({ page }) => {
+  await choose(page, 1, "Kök makine");
+  const local = await page.locator('[data-file-pane="0"] .file-list').boundingBox();
+  await page.evaluate(({ x, y }) => {
+    (window as any).emitEvent("tauri://drag-drop", { paths: ["C:/incoming/one.txt"], position: { x: x * devicePixelRatio, y: y * devicePixelRatio } });
+  }, { x: local!.x + 10, y: local!.y + 10 });
+  await expect(page.locator(".transfer-row")).toHaveCount(1);
+  expect(await page.evaluate(() => (window as any).calls.find((c: any) => c.command === "file_transfer").dest)).toEqual({ connection: "local", path: "C:/test\\one.txt" });
+  await page.evaluate(() => { const w = window as any; w.notice = ""; w.emitEvent("tauri://drag-drop", { paths: ["C:/incoming/one.txt"], position: { x: -10, y: -10 } }); });
+  await expect.poll(() => page.evaluate(() => (window as any).notice)).toBe("Drop files on a connected remote panel.");
+  await expect(page.locator(".transfer-row")).toHaveCount(1);
+  await page.evaluate(() => { const w = window as any; w.deferTransfer = true; w.dialogPaths = ["C:/incoming/one.txt"]; });
+  await page.getByRole("button", { name: "Upload files…" }).click();
+  await expect(page.locator(".transfer-row")).toHaveCount(2);
+  const remote = await page.locator('[data-file-pane="1"] .file-list').boundingBox();
+  await page.evaluate(({ x, y }) => {
+    (window as any).emitEvent("tauri://drag-drop", { paths: ["C:/incoming/one.txt"], position: { x: x * devicePixelRatio, y: y * devicePixelRatio } });
+  }, { x: remote!.x + 10, y: remote!.y + 10 });
+  await page.evaluate(() => (window as any).resolveTransfer());
+  await expect(page.locator(".transfer-row")).toHaveCount(2);
+  expect(await page.evaluate(() => (window as any).calls.filter((c: any) => c.command === "file_transfer"))).toHaveLength(2);
+});
+
+test("a new drop preserves completion updates queued in the same browser task", async ({ page }) => {
+  await choose(page, 1, "Kök makine");
+  await page.evaluate(() => { const w = window as any; w.deferTransfer = true; w.dialogPaths = ["C:/incoming/one.txt"]; });
+  await page.getByRole("button", { name: "Upload files…" }).click();
+  await expect(page.locator(".transfer-row")).toHaveCount(1);
+  const remote = await page.locator('[data-file-pane="1"] .file-list').boundingBox();
+  await page.evaluate(async ({ x, y }) => {
+    const w = window as any;
+    w.deferTransfer = false;
+    w.resolveTransfer();
+    for (let n = 0; n < 30; n++) await Promise.resolve();
+    w.emitEvent("tauri://drag-drop", { paths: ["C:/incoming/two.txt"], position: { x: x * devicePixelRatio, y: y * devicePixelRatio } });
+  }, { x: remote!.x + 10, y: remote!.y + 10 });
+  await expect(page.locator(".transfer-row")).toHaveCount(2);
+  for (const row of await page.locator(".transfer-row").all()) await expect(row).toContainText("Done");
+});
+
+for (const destination of ["remote", "local"]) {
+  test(`existing ${destination} file requires a separate approval for every collision`, async ({ page }) => {
+    await choose(page, 1, "Kök makine");
+    await page.evaluate(() => {
+      const w = window as any;
+      w.conflictPaths = ["/destination/first.txt", "/destination/second.txt"];
+      w.dialogPaths = ["C:/incoming/one.txt"];
+    });
+    if (destination === "remote") await page.getByRole("button", { name: "Upload files…" }).click();
+    else {
+      await page.locator('[data-file-pane="1"] .file-row').click();
+      await page.getByRole("button", { name: "Copy to left panel" }).click();
+    }
+    const dialog = page.getByRole("dialog", { name: "Replace existing file?" });
+    await expect(dialog).toContainText("/destination/first.txt");
+    await dialog.getByRole("button", { name: "Replace file", exact: true }).click();
+    await expect(dialog).toContainText("/destination/second.txt");
+    expect(await page.evaluate(() => (window as any).replacedPaths)).toEqual(["/destination/first.txt"]);
+    await dialog.getByRole("button", { name: "Skip file", exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page.locator(".transfer-row")).toContainText("Done · 1 skipped");
+    const calls = await page.evaluate(() => (window as any).calls);
+    expect(calls.find((c: any) => c.command === "file_transfer")).toMatchObject({ overwrite: false, confirmOverwrite: true });
+    expect(calls.filter((c: any) => c.command === "prompt_answer").map((c: any) => c.answers)).toEqual([["replace"], ["skip"]]);
+    await expect(page.getByRole("checkbox", { name: "Overwrite existing files" })).toHaveCount(0);
+  });
+}
+
+test("skipping a file remains Skipped when summary and completion arrive after IPC", async ({ page }) => {
+  await choose(page, 1, "Kök makine");
+  await page.evaluate(() => { const w = window as any; w.dialogPaths = ["C:/incoming/one.txt"]; w.conflictPaths = ["/home/test/one.txt"]; w.lateSummary = true; });
+  await page.getByRole("button", { name: "Upload files…" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Skip file" }).click();
+  await expect(page.locator(".transfer-row")).toContainText("Done");
+  await page.evaluate(() => { const w = window as any; w.emitEvent("transfer-summary", w.lastSummary); w.emitEvent("transfer-state", { id: w.lastSummary.id, state: "done" }); });
+  await expect(page.locator(".transfer-row")).toContainText("Skipped");
+  expect(await page.evaluate(() => (window as any).replacedPaths ?? [])).toEqual([]);
+});
+
+for (const dismiss of ["close", "navigate", "revoke"]) {
+  test(`overwrite approval fails closed on ${dismiss}`, async ({ page }) => {
+    await choose(page, 1, "Kök makine");
+    await page.evaluate(() => { const w = window as any; w.dialogPaths = ["C:/incoming/one.txt"]; w.conflictPaths = ["/home/test/one.txt"]; });
+    await page.getByRole("button", { name: "Upload files…" }).click();
+    const dialog = page.getByRole("dialog", { name: "Replace existing file?" });
+    await expect(dialog).toBeVisible();
+    if (dismiss === "close") await dialog.getByRole("button", { name: "Close dialog" }).click();
+    else if (dismiss === "navigate") {
+      const path = page.getByRole("textbox", { name: "Right path" });
+      await path.fill("/different"); await path.press("Enter");
+    } else await page.evaluate(() => { const w = window as any; w.emitEvent("sftp-closed", { id: w.calls.find((c: any) => c.command === "sftp_connect").id }); });
+    await expect(dialog).toHaveCount(0);
+    await expect(page.locator(".transfer-row")).toContainText("Cancelled");
+    expect(await page.evaluate(() => (window as any).replacedPaths ?? [])).toEqual([]);
+    expect(await page.evaluate(() => (window as any).calls.filter((c: any) => c.command === "prompt_answer").map((c: any) => c.answers))).toEqual([["cancel"]]);
+  });
+}
+
+test("retry after directory refresh retains the current destination approval binding", async ({ page }) => {
+  await choose(page, 1, "Kök makine");
+  await page.evaluate(() => { const w = window as any; w.dialogPaths = ["C:/incoming/one.txt"]; w.transferFailure = "Permission denied"; });
+  await page.getByRole("button", { name: "Upload files…" }).click();
+  await expect(page.locator(".transfer-row")).toContainText("Permission denied");
+  await expect(page.getByRole("button", { name: "Upload files…" })).toBeEnabled();
+  await page.evaluate(() => { const w = window as any; w.transferFailure = ""; w.conflictPaths = ["/home/test/one.txt"]; });
+  await page.getByRole("button", { name: "Retry transfer" }).click();
+  const dialog = page.getByRole("dialog", { name: "Replace existing file?" });
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole("button", { name: "Replace file", exact: true }).click();
+  await expect(page.locator(".transfer-row")).toContainText("Done");
+});
+
+test("external editor replacement requires explicit approval after the remote file changes", async ({ page }) => {
+  await choose(page, 1, "Kök makine");
+  await page.evaluate(() => { (window as any).editConflict = true; });
+  await page.locator('[data-file-pane="1"] .file-row').click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Open in external editor" }).click();
+  await page.getByRole("button", { name: "Upload saved changes" }).click();
+  const dialog = page.getByRole("dialog", { name: "Replace existing file?" });
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  expect(await page.evaluate(() => (window as any).calls.filter((c: any) => c.command === "file_edit_save" && c.overwrite))).toHaveLength(0);
+  await page.getByRole("button", { name: "Upload saved changes" }).click();
+  await dialog.getByRole("button", { name: "Replace file", exact: true }).click();
+  expect(await page.evaluate(() => (window as any).calls.filter((c: any) => c.command === "file_edit_save" && c.overwrite))).toHaveLength(1);
+});
+
 test("pasted Windows file paths select a file and copy in either pane direction", async ({
   page,
 }) => {

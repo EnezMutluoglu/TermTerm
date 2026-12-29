@@ -267,6 +267,46 @@ test("multi-select moves exact hosts; a nested group duplicate retains relations
   );
 });
 
+test("moves a nested group to root and saves its contents in place", async ({ page }) => {
+  await start(page);
+  await folder(page, "Production");
+  await page.locator(".group-main").filter({ hasText: "Nested" }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Move to group…", exact: true }).click();
+  const destination = page.getByLabel("Destination group");
+  await expect(destination.locator("option").first()).toHaveText("Root directory");
+  await destination.selectOption("");
+  await page.getByRole("button", { name: "Move records", exact: true }).click();
+  await expect(page.locator(".group-main").filter({ hasText: "Nested" })).toHaveCount(0);
+  const moved = await saved(page);
+  expect(moved.find((r: any) => r.id === "child").data.groupId).toBe("");
+  expect(moved.find((r: any) => r.id === "c").data.groupId).toBe("child");
+  expect(moved.find((r: any) => r.id === "a").data.groupId).toBe("g");
+  await page.locator(".breadcrumb").getByRole("button", { name: "Hosts", exact: true }).click();
+  await expect(page.locator(".group-main").filter({ hasText: "Nested" })).toBeVisible();
+  await folder(page, "Nested");
+  await expect(card(page, "Nested host")).toBeVisible();
+  await menu(page, "Nested host", "Move to group…");
+  await expect(page.getByLabel("Destination group").locator("option").first()).toHaveText("No group");
+});
+
+test("editing a group can save it at root without offering descendants", async ({ page }) => {
+  await start(page);
+  await page.locator(".group-main").filter({ hasText: "Production" }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Edit", exact: true }).click();
+  const parent = page.getByLabel("Parent group");
+  await expect(parent.locator("option").first()).toHaveText("Root directory");
+  await expect(parent.locator('option[value="child"]')).toHaveCount(0);
+  await page.locator(".editor-footer").getByRole("button", { name: "Cancel", exact: true }).click();
+  await folder(page, "Production");
+  await page.locator(".group-main").filter({ hasText: "Nested" }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Edit", exact: true }).click();
+  await page.getByLabel("Parent group").selectOption("");
+  await page.locator(".editor-footer").getByRole("button", { name: "Save", exact: true }).click();
+  await expect.poll(async () => (await saved(page)).find((r: any) => r.id === "child").data.groupId).toBe("");
+  await page.locator(".breadcrumb").getByRole("button", { name: "Hosts", exact: true }).click();
+  await expect(page.locator(".group-main").filter({ hasText: "Nested" })).toBeVisible();
+});
+
 test("copy/cut/paste works across folders and failures preserve the original record", async ({
   page,
 }) => {

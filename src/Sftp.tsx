@@ -12,6 +12,7 @@ import {
   RefreshCw,
   FolderPlus,
   ArrowDownToLine,
+  Upload,
   HardDrive,
   Server,
   X,
@@ -45,6 +46,7 @@ type Transfer = {
   name: string;
   source: Endpoint;
   dest: Endpoint;
+  target: { pane: number; epoch: number };
   state:
     | "queued"
     | "running"
@@ -52,11 +54,15 @@ type Transfer = {
     | "cancelling"
     | "cancelled"
     | "done"
+    | "skipped"
     | "error";
   bytes: number;
   total: number;
   error?: string;
+  skipped?: number;
 };
+type Conflict = { id: string; transferId: string; source: Endpoint; dest: Endpoint };
+type Edit = { id: string; path: string; name: string; target: Transfer["target"]; remote: Endpoint };
 const bytes = (n: number) =>
   n < 1024
     ? `${n} B`
@@ -102,11 +108,13 @@ function Sftp({
   const [hosts, setHosts] = useState(["local", ""]);
   const [recentHosts, setRecentHosts] = useState<string[]>([]);
   const [queue, setQueue] = useState<Transfer[]>([]);
-  const [edits, setEdits] = useState<
-    { id: string; path: string; name: string }[]
-  >([]);
+  const [edits, setEdits] = useState<Edit[]>([]);
+  const [editConflict, setEditConflict] = useState<Edit | null>(null);
+  const [editPending, setEditPending] = useState(false);
+  const [conflicts, setConflicts] = useState<Conflict[]>([]);
+  const conflictRef = useRef(conflicts);
+  const skipped = useRef(new Map<string, number>());
   const [hidden, setHidden] = useState(false);
-  const [overwrite, setOverwrite] = useState(false);
   const [context, setContext] = useState<{
     position: MenuPosition;
     title: string;
@@ -140,6 +148,7 @@ function Sftp({
   const suppressClick = useRef(false);
   const [dragging, setDragging] = useState(false);
   const [actionPending, setActionPending] = useState(false);
+  const [uploadPending, setUploadPending] = useState<number | null>(null);
   const dropRef = useRef<(i: number, paths: string[]) => Promise<void>>(
     async () => {},
   );
@@ -153,6 +162,35 @@ function Sftp({
     );
     setPanes(paneRef.current);
   };
+  function targetValid(target: Transfer["target"], dest: Endpoint, name: string) {
+    const pane = paneRef.current[target.pane];
+    return live.current && visibleRef.current && epochs.current[target.pane] === target.epoch &&
+      !pane.loading && !pane.error && pane.endpoint.connection === dest.connection &&
+      join(pane.endpoint, name) === dest.path;
+  }
+  async function answerConflict(conflict: Conflict, decision: "replace" | "skip" | "cancel") {
+    if (!conflictRef.current.some(c => c.id === conflict.id)) return;
+    conflictRef.current = conflictRef.current.filter(c => c.id !== conflict.id);
+    setConflicts(conflictRef.current);
+    const transfer = queueRef.current.find(t => t.id === conflict.transferId);
+    if (!transfer || !active.current.has(transfer.id) || cancelled.current.has(transfer.id) ||
+        !targetValid(transfer.target, transfer.dest, transfer.name)) decision = "cancel";
+    try { await call("prompt_answer", { id: conflict.id, answers: [decision] }); }
+    catch (e) { if (live.current) notify(errorText(e)); }
+  }
+  function cancelConflicts(id?: string) {
+    for (const conflict of [...conflictRef.current])
+      if (!id || conflict.transferId === id) void answerConflict(conflict, "cancel");
+  }
+  useEffect(() => {
+    for (const conflict of [...conflictRef.current]) {
+      const transfer = queueRef.current.find(t => t.id === conflict.transferId);
+      if (!transfer || !targetValid(transfer.target, transfer.dest, transfer.name))
+        void answerConflict(conflict, "cancel");
+    }
+    if (editConflict && !targetValid(editConflict.target, editConflict.remote, editConflict.name))
+      setEditConflict(null);
+  }, [panes, visible]);
   async function load(
     i: number,
     endpoint = paneRef.current[i].endpoint,
@@ -213,6 +251,7 @@ function Sftp({
   useEffect(() => {
     live.current = true;
     return () => {
+      cancelConflicts();
       live.current = false;
       epochs.current = epochs.current.map((n) => n + 1);
       for (const id of active.current)
@@ -239,13 +278,13 @@ function Sftp({
       });
       for (const transfer of queueRef.current) {
         if ((transfer.source.connection === payload.id || transfer.dest.connection === payload.id) &&
-            !["done","error","cancelled"].includes(transfer.state)) {
+            !["done","skipped","error","cancelled"].includes(transfer.state)) {
           cancelled.current.add(transfer.id);
           if (active.current.has(transfer.id))
             void call("transfer_control",{id:transfer.id,action:"cancel"}).catch(()=>{});
         }
       }
-      setQueue(rows => rows.map(row => cancelled.current.has(row.id) && !["done","error","cancelled"].includes(row.state)
+      setQueue(rows => rows.map(row => cancelled.current.has(row.id) && !["done","skipped","error","cancelled"].includes(row.state)
         ? {...row,state:"cancelled",error:message} : row));
     });
     return () => { void un.then(stop => stop()); };
@@ -268,13 +307,27 @@ function Sftp({
       state: Transfer["state"];
       error?: string;
     }>("transfer-state", ({ payload }) => {
+      if (["cancelling", "cancelled", "done", "error"].includes(payload.state)) cancelConflicts(payload.id);
       setQueue((q) =>
         q.map((t) =>
           t.id === payload.id
-            ? { ...t, state: payload.state, error: payload.error }
+            ? { ...t, state: payload.state === "done" && t.bytes === 0 && (skipped.current.get(t.id) ?? 0) > 0 ? "skipped" : payload.state, error: payload.error }
             : t,
         ),
       );
+    });
+    const summaries = listen<{ id: string; skipped: number }>("transfer-summary", ({ payload }) => {
+      skipped.current.set(payload.id, payload.skipped);
+      setQueue(rows => rows.map(t => t.id === payload.id
+        ? { ...t, skipped: payload.skipped, state: t.state === "done" && t.bytes === 0 && payload.skipped > 0 ? "skipped" : t.state } : t));
+    });
+    const questions = listen<Conflict>("transfer-conflict", ({ payload }) => {
+      if (!active.current.has(payload.transferId) || conflictRef.current.some(c => c.id === payload.id)) return;
+      conflictRef.current = [...conflictRef.current, payload];
+      setConflicts(conflictRef.current);
+      const transfer = queueRef.current.find(t => t.id === payload.transferId);
+      if (!transfer || !targetValid(transfer.target, transfer.dest, transfer.name))
+        void answerConflict(payload, "cancel");
     });
     const drops = getCurrentWebview().onDragDropEvent(({ payload }) => {
       if (payload.type !== "drop" || !visibleRef.current) return;
@@ -285,10 +338,13 @@ function Sftp({
       const panel = element?.closest<HTMLElement>("[data-file-pane]");
       if (panel)
         void dropRef.current(Number(panel.dataset.filePane), payload.paths);
+      else notify(tr("Drop files on a connected remote panel."));
     });
     return () => {
       void un.then((f) => f());
       void states.then((f) => f());
+      void summaries.then((f) => f());
+      void questions.then((f) => f());
       void drops.then((f) => f());
     };
   }, []);
@@ -375,9 +431,11 @@ function Sftp({
     )
       return;
     active.current.add(t.id);
+    skipped.current.delete(t.id);
+    queueRef.current = queueRef.current.map(old => old.id === t.id ? { ...old, target: t.target } : old);
     setQueue((q) =>
       q.map((old) =>
-        old.id === t.id ? { ...old, state: "running", error: undefined } : old,
+        old.id === t.id ? { ...old, target: t.target, state: "running", error: undefined, skipped: undefined } : old,
       ),
     );
     try {
@@ -385,12 +443,13 @@ function Sftp({
         id: t.id,
         source: t.source,
         dest: t.dest,
-        overwrite,
+        overwrite: false,
+        confirmOverwrite: true,
       });
       setQueue((q) =>
         q.map((old) =>
           old.id === t.id
-            ? { ...old, state: "done", bytes: count, total: count }
+            ? { ...old, state: count === 0 && (skipped.current.get(t.id) ?? 0) > 0 ? "skipped" : "done", skipped: skipped.current.get(t.id), bytes: count, total: count }
             : old,
         ),
       );
@@ -409,6 +468,7 @@ function Sftp({
         ),
       );
     } finally {
+      cancelConflicts(t.id);
       active.current.delete(t.id);
     }
   }
@@ -441,10 +501,12 @@ function Sftp({
         name: e.name,
         source: { ...source.endpoint, path: e.path },
         dest: { ...dest.endpoint, path: join(dest.endpoint, e.name) },
+        target: { pane: 1 - i, epoch: epochs.current[1 - i] },
         state: "queued",
         bytes: 0,
         total: e.size,
       }));
+    queueRef.current = [...queueRef.current, ...transfers];
     setQueue((q) => [...q, ...transfers]);
     for (const t of transfers) await runTransfer(t);
     if (
@@ -462,7 +524,28 @@ function Sftp({
       return tr("Wait for both directories to load successfully.");
     return "";
   }
+  async function uploadFiles(i: number) {
+    const endpoint = { ...paneRef.current[i].endpoint };
+    const epoch = epochs.current[i];
+    setUploadPending(i);
+    try {
+      const paths = await open({ title: tr("Upload files…"), multiple: true, directory: false });
+      if (!paths || !live.current) return;
+      const current = paneRef.current[i];
+      if (!visibleRef.current || epochs.current[i] !== epoch ||
+          current.endpoint.connection !== endpoint.connection || current.endpoint.path !== endpoint.path) {
+        notify(tr("The directory changed. Choose the file again."));
+        return;
+      }
+      await dropRef.current(i, typeof paths === "string" ? [paths] : paths);
+    } catch (e) {
+      if (live.current) notify(errorText(e));
+    } finally {
+      if (live.current) setUploadPending(null);
+    }
+  }
   dropRef.current = async (i, paths) => {
+    if (!live.current || !visibleRef.current) return;
     const pane = paneRef.current[i];
     const endpoint = { ...pane.endpoint };
     if (!endpoint.connection) {
@@ -473,7 +556,12 @@ function Sftp({
       notify(tr("Wait for both directories to load successfully."));
       return;
     }
-    const transfers: Transfer[] = paths.map((path) => ({
+    const transfers: Transfer[] = [...new Set(paths)].filter(path => !queueRef.current.some(t =>
+      (active.current.has(t.id) || t.state === "queued") &&
+      t.source.connection === "local" && t.source.path === path &&
+      t.dest.connection === endpoint.connection &&
+      t.dest.path === join(endpoint, path.split(/[\\/]/).pop() || ""),
+    )).map((path) => ({
       id: crypto.randomUUID(),
       name: path.split(/[\\/]/).pop() || path,
       source: { connection: "local", path },
@@ -481,11 +569,14 @@ function Sftp({
         ...endpoint,
         path: join(endpoint, path.split(/[\\/]/).pop() || ""),
       },
+      target: { pane: i, epoch: epochs.current[i] },
       state: "queued",
       bytes: 0,
       total: 0,
     }));
-    setQueue((q) => [...q, ...transfers]);
+    if (!transfers.length) return;
+    queueRef.current = [...queueRef.current, ...transfers];
+    setQueue(q => [...q, ...transfers]);
     for (const t of transfers) await runTransfer(t);
     if (
       paneRef.current[i].endpoint.connection === endpoint.connection &&
@@ -575,12 +666,14 @@ function Sftp({
     }
   }
   async function editFile(i: number, entry: FileEntry) {
+    const target = { pane: i, epoch: epochs.current[i] };
+    const remote = { ...paneRef.current[i].endpoint, path: entry.path };
     try {
       const edit = await call<{ id: string; path: string; name: string }>(
         "file_edit",
         { endpoint: { ...paneRef.current[i].endpoint, path: entry.path } },
       );
-      if (live.current) setEdits((a) => [...a, edit]);
+      if (live.current) setEdits((a) => [...a, { ...edit, target, remote }]);
     } catch (e) {
       notify(errorText(e));
     }
@@ -790,9 +883,6 @@ function Sftp({
           <Check checked={hidden} onChange={setHidden}>
             {tr("Hidden files")}
           </Check>
-          <Check checked={overwrite} onChange={setOverwrite}>
-            {tr("Overwrite existing files")}
-          </Check>
         </div>
       </div>
       {edits.map((edit) => (
@@ -805,16 +895,20 @@ function Sftp({
           </span>
           <button
             className="secondary"
+            disabled={editPending || !!editConflict}
             onClick={async () => {
               try {
                 await call("file_edit_save", {
                   id: edit.id,
-                  overwrite,
+                  overwrite: false,
                   close: false,
                 });
                 notify(tr("Remote file updated."));
               } catch (e) {
-                notify(errorText(e));
+                if (String(e).includes("Remote file changed since opening.")) {
+                  if (targetValid(edit.target, edit.remote, edit.name)) setEditConflict(edit);
+                  else notify(tr("The directory changed. Choose the file again."));
+                } else notify(errorText(e));
               }
             }}
           >
@@ -829,6 +923,7 @@ function Sftp({
                 close: true,
               });
               setEdits((a) => a.filter((e) => e.id !== edit.id));
+              setEditConflict(current => current?.id === edit.id ? null : current);
             }}
           >
             {tr("Finish editing")}
@@ -927,6 +1022,16 @@ function Sftp({
               )}
             </div>
             <div className="file-actions">
+              {p.endpoint.connection && p.endpoint.connection !== "local" && (
+                <button
+                  className="text-btn"
+                  disabled={p.loading || !!p.error || uploadPending !== null}
+                  onClick={() => void uploadFiles(i)}
+                >
+                  <Upload size={15} />
+                  {tr("Upload files…")}
+                </button>
+              )}
               <button
                 className="text-btn"
                 disabled={!p.endpoint.connection || p.loading || !!p.error}
@@ -1086,7 +1191,7 @@ function Sftp({
           </span>
           <button
             className="text-btn"
-            onClick={() => setQueue((q) => q.filter((t) => t.state !== "done"))}
+            onClick={() => setQueue((q) => q.filter((t) => !["done", "skipped"].includes(t.state)))}
           >
             {tr("Clear completed")}
           </button>
@@ -1123,6 +1228,7 @@ function Sftp({
               </div>
               <span className={t.state === "error" ? "danger" : "muted"}>
                 {tr(t.state[0].toUpperCase() + t.state.slice(1))}
+                {!!t.skipped && t.state !== "skipped" && ` · ${tr("{count} skipped", { count: t.skipped })}`}
               </span>
               {["queued", "running", "paused"].includes(t.state) && (
                 <div className="button-row">
@@ -1154,7 +1260,12 @@ function Sftp({
                   title={tr("Retry transfer")}
                   onClick={() => {
                     cancelled.current.delete(t.id);
-                    void runTransfer(t);
+                    const pane = paneRef.current[t.target.pane];
+                    if (pane.endpoint.connection !== t.dest.connection || join(pane.endpoint, t.name) !== t.dest.path) {
+                      notify(tr("The directory changed. Choose the file again."));
+                      return;
+                    }
+                    void runTransfer({ ...t, target: { ...t.target, epoch: epochs.current[t.target.pane] } });
                   }}
                 >
                   <RotateCcw size={16} />
@@ -1164,6 +1275,40 @@ function Sftp({
           ))
         )}
       </section>
+      {conflicts[0] ? (
+        <Modal title={tr("Replace existing file?")} onClose={() => void answerConflict(conflicts[0], "cancel")}>
+          <div className="modal-body">
+            <p>{tr("A file already exists at the destination. Replace only this file?")}</p>
+            <p style={{ overflowWrap: "anywhere" }}>{conflicts[0].dest.path}</p>
+          </div>
+          <footer>
+            <button className="secondary" onClick={() => void answerConflict(conflicts[0], "cancel")}>{tr("Cancel transfer")}</button>
+            <button className="secondary" onClick={() => void answerConflict(conflicts[0], "skip")}>{tr("Skip file")}</button>
+            <button className="primary" onClick={() => void answerConflict(conflicts[0], "replace")}>{tr("Replace file")}</button>
+          </footer>
+        </Modal>
+      ) : editConflict && (
+        <Modal title={tr("Replace existing file?")} onClose={() => setEditConflict(null)}>
+          <div className="modal-body">
+            <p>{tr("The remote file changed since opening. Replace it with your saved changes?")}</p>
+            <p style={{ overflowWrap: "anywhere" }}>{editConflict.remote.path}</p>
+          </div>
+          <footer>
+            <button className="secondary" disabled={editPending} onClick={() => setEditConflict(null)}>{tr("Cancel")}</button>
+            <button className="primary" disabled={editPending} onClick={async () => {
+              const edit = editConflict;
+              if (editPending || !targetValid(edit.target, edit.remote, edit.name)) { setEditConflict(null); return; }
+              setEditPending(true);
+              setEditConflict(null);
+              try {
+                await call("file_edit_save", { id: edit.id, overwrite: true, close: false });
+                notify(tr("Remote file updated."));
+              } catch (e) { if (live.current) notify(errorText(e)); }
+              finally { if (live.current) setEditPending(false); }
+            }}>{tr("Replace file")}</button>
+          </footer>
+        </Modal>
+      )}
       {action && (
         <Modal
           title={

@@ -681,8 +681,9 @@ pub async fn file_transfer(
     source: files::Endpoint,
     dest: files::Endpoint,
     overwrite: bool,
+    confirm_overwrite: Option<bool>,
 ) -> Api<u64> {
-    files::copy(&app, &state, &id, source, dest, overwrite)
+    files::copy(&app, &state, &id, source, dest, overwrite, confirm_overwrite.unwrap_or(false))
         .await
         .map_err(err)
 }

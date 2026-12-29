@@ -13,16 +13,17 @@ const record = (kind, data) => ({
 });
 const hash = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
 async function invoke(command, args = {}) {
+  // A top-level error field is a WebDriver error envelope and can replay the command.
   const r = await browser.executeAsync(
     (command, args, done) =>
       window.__TAURI__.core.invoke(command, args).then(
         (value) => done({ value }),
-        (e) => done({ error: String(e) }),
+        (e) => done({ failureMessage: String(e) }),
       ),
     command,
     args,
   );
-  if (r.error) throw Error(r.error);
+  if (r.failureMessage !== undefined) throw Error(r.failureMessage);
   return r.value;
 }
 async function launch(command, args) {

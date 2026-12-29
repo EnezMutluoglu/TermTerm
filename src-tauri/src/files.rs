@@ -101,6 +101,7 @@ pub async fn edit_begin(
             path: local.to_string_lossy().into(),
         },
         false,
+        false,
     )
     .await?;
     ensure!(
@@ -158,6 +159,7 @@ pub async fn edit_save(
             },
             edit.remote.clone(),
             true,
+            false,
         )
         .await?;
         let hash = remote_hash(state, &edit.remote).await?;
@@ -315,7 +317,9 @@ pub async fn copy(
     source: Endpoint,
     dest: Endpoint,
     overwrite: bool,
+    confirm_overwrite: bool,
 ) -> Result<u64> {
+    let overwrite = overwrite && !confirm_overwrite;
     let control = crate::transfers::start(app, state, id)?;
     let endpoints=[source.connection.clone(),dest.connection.clone()];
     let result = async {
@@ -324,12 +328,15 @@ pub async fn copy(
         let source_vpn = source_conn.as_ref().and_then(|connection|connection._ssh.vpn.clone());
         let dest_vpn = dest_conn.as_ref().and_then(|connection|connection._ssh.vpn.clone());
         let _registrations = control.bind_vpns(source_vpn.into_iter().chain(dest_vpn).collect())?;
-        copy_inner(app,id,source,dest,overwrite,&control,source_conn,dest_conn).await
+        copy_inner(app,state,id,source,dest,overwrite,confirm_overwrite,&control,source_conn,dest_conn).await
     }.await;
     for endpoint in endpoints {
         if endpoint!="local" {if let Ok(connection)=connection(state,&endpoint).await {
             if let Some(audit)=&connection._ssh._audit {audit.record(if result.is_ok(){"sftp.completed"}else{"sftp.failed"},result.as_ref().copied().unwrap_or(0));}
         }}
+    }
+    if confirm_overwrite {
+        let _ = app.emit("transfer-summary", serde_json::json!({"id":id,"skipped":control.skipped()}));
     }
     crate::transfers::finish(app, state, id, &result);
     result
@@ -340,6 +347,7 @@ async fn fingerprint(
 ) -> Result<(bool, bool, u64, u128)> {
     if let Some(c) = conn {
         let m = c.sftp.symlink_metadata(&endpoint.path).await?;
+        ensure!(m.is_dir() || m.is_regular() || m.is_symlink(), "Only regular files and directories are transferred");
         Ok((
             m.is_dir(),
             m.is_symlink(),
@@ -348,6 +356,7 @@ async fn fingerprint(
         ))
     } else {
         let m = tokio::fs::symlink_metadata(&endpoint.path).await?;
+        ensure!(m.is_dir() || m.is_file() || m.is_symlink(), "Only regular files and directories are transferred");
         Ok((
             m.is_dir(),
             m.is_symlink(),
@@ -356,6 +365,17 @@ async fn fingerprint(
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_nanos(),
         ))
+    }
+}
+async fn destination_fingerprint(
+    endpoint: &Endpoint,
+    conn: &Option<Arc<SftpConnection>>,
+) -> Result<Option<(bool, bool, u64, u128)>> {
+    match fingerprint(endpoint, conn).await {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            || matches!(error.downcast_ref::<russh_sftp::client::error::Error>(), Some(russh_sftp::client::error::Error::Status(status)) if status.status_code == russh_sftp::protocol::StatusCode::NoSuchFile) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 async fn input_file(
@@ -403,10 +423,12 @@ async fn output_file(
 #[allow(clippy::too_many_arguments)]
 async fn copy_inner(
     app: &AppHandle,
+    state: &Shared,
     id: &str,
     source: Endpoint,
     dest: Endpoint,
     overwrite: bool,
+    confirm_overwrite: bool,
     control: &crate::transfers::Control,
     source_conn: Option<Arc<SftpConnection>>,
     dest_conn: Option<Arc<SftpConnection>>,
@@ -446,12 +468,14 @@ async fn copy_inner(
                 "Cannot copy a directory into itself"
             );
         }
-        if let Some(c) = &dest_conn {
-            if c.sftp.metadata(&dest.path).await.is_err() {
-                control.io(c.sftp.create_dir(&dest.path)).await?;
-            }
+        if let Some(metadata) = control.io(destination_fingerprint(&dest, &dest_conn)).await? {
+            ensure!(metadata.0 && !metadata.1, "Destination must be a directory, not a file or symbolic link");
         } else {
-            control.io(tokio::fs::create_dir_all(&dest.path)).await?;
+            if let Some(c) = &dest_conn {
+                control.io(c.sftp.create_dir(&dest.path)).await?;
+            } else {
+                control.io(tokio::fs::create_dir_all(&dest.path)).await?;
+            }
         }
         let mut total = 0;
         for e in control.io(list_connected(&source,source_conn.as_deref())).await? {
@@ -466,6 +490,7 @@ async fn copy_inner(
             };
             total += Box::pin(copy_inner(
                 app,
+                state,
                 id,
                 Endpoint {
                     connection: source.connection.clone(),
@@ -476,6 +501,7 @@ async fn copy_inner(
                     path,
                 },
                 overwrite,
+                confirm_overwrite,
                 control,
                 source_conn.clone(),
                 dest_conn.clone(),
@@ -484,16 +510,19 @@ async fn copy_inner(
         }
         return Ok(total);
     }
-    let exists = if let Some(c) = &dest_conn {
-        control
-            .io(c.sftp.symlink_metadata(&dest.path))
-            .await
-            .is_ok()
+    let existing = control.io(destination_fingerprint(&dest, &dest_conn)).await?;
+    let exists = existing.is_some();
+    let confirmed = if exists && confirm_overwrite {
+        ensure!(existing.is_some_and(|metadata| !metadata.0 && !metadata.1), "Only regular files can be replaced");
+        if !control.confirm_overwrite(app, state, id, &source, &dest).await? {
+            return Ok(0);
+        }
+        true
     } else {
-        tokio::fs::symlink_metadata(&dest.path).await.is_ok()
+        false
     };
     ensure!(
-        overwrite || !exists,
+        confirmed || overwrite || !exists,
         "Destination exists; enable overwrite to replace it"
     );
     let staging = format!("{}.termterm-{}.part", dest.path, uuid::Uuid::new_v4());
@@ -531,7 +560,12 @@ async fn copy_inner(
         ensure!(control.io(fingerprint(&source,&source_conn)).await?==metadata&&transferred==metadata.2,"Source changed during transfer; retry");
         control.begin_commit().await?;
         // Do not cancel a rename halfway through: it may already have reached the server.
-        let committed=commit_file(&staging,&dest, &dest_conn,overwrite,exists).await;
+        let committed=async {
+            if confirmed {
+                ensure!(Some(control.io(fingerprint(&dest,&dest_conn)).await?)==existing,"Destination changed after overwrite confirmation; retry");
+            }
+            commit_file(&staging,&dest, &dest_conn,overwrite||confirmed,exists).await
+        }.await;
         control.end_commit();
         committed?;
         app.emit("transfer-progress",serde_json::json!({"id":id,"transferred":transferred,"total":metadata.2}))?;
@@ -580,6 +614,20 @@ async fn commit_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn destination_metadata_distinguishes_missing_files_and_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint { connection: "local".into(), path: dir.path().join("target").to_string_lossy().into() };
+        assert!(destination_fingerprint(&endpoint, &None).await.unwrap().is_none());
+        tokio::fs::write(&endpoint.path, b"original").await.unwrap();
+        let original = destination_fingerprint(&endpoint, &None).await.unwrap().unwrap();
+        assert!(!original.0 && !original.1);
+        tokio::fs::write(&endpoint.path, b"changed destination").await.unwrap();
+        assert_ne!(destination_fingerprint(&endpoint, &None).await.unwrap(), Some(original));
+        let directory = Endpoint { connection: "local".into(), path: dir.path().to_string_lossy().into() };
+        assert!(destination_fingerprint(&directory, &None).await.unwrap().unwrap().0);
+    }
 
     #[tokio::test]
     async fn local_location_selects_quoted_file_and_preserves_directories() {

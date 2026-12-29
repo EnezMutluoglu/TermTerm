@@ -76,6 +76,9 @@ w.__TAURI_INTERNALS__ = {
         },
       };
     if (command === "vault_info") return vault;
+    if (command === "vpn_status")
+      return { available: false, platform: "windows", reason: "Fixture", labOnly: false, maxConnections: 3 };
+    if (command === "vpn_profiles" || command === "vpn_sessions") return [];
     if (command === "records_save") {
       for (const r of args.records) {
         vault.records = vault.records.filter((v) => v.id !== r.id);

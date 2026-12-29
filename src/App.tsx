@@ -1242,6 +1242,11 @@ export default function App() {
   }, [vault?.id, records.find((r) => r.kind === "settings")?.updatedAt]);
   const folders = useMemo(() => indexHostFolders(records), [records]);
   const groups = folders.groups;
+  const moveSelection = useMemo(
+    () => new Set(moving && !moving.copy ? containedRecords(records, moving.ids).map((r) => r.id) : []),
+    [records, moving],
+  );
+  const movingGroup = moving?.ids.some((id) => recordsById.get(id)?.kind === "group");
   const currentGroup = folders.byId.get(group);
   const groupTrail: Entity[] = [];
   for (
@@ -2360,15 +2365,9 @@ export default function App() {
               value={moveTo}
               onChange={setMoveTo}
               options={[
-                { value: "", label: tr("No group") },
+                { value: "", label: tr(movingGroup ? "Root directory" : "No group") },
                 ...groups
-                  .filter(
-                    (g) =>
-                      moving.copy ||
-                      !containedRecords(records, moving.ids).some(
-                        (r) => r.id === g.id,
-                      ),
-                  )
+                  .filter((g) => !moveSelection.has(g.id))
                   .map((g) => ({ value: g.id, label: g.data.label })),
               ]}
             />

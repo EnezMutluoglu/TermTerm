@@ -11,7 +11,27 @@ use std::{
     time::Duration,
 };
 use tauri::{AppHandle, Emitter};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
+
+struct PendingConflict {
+    state: Shared,
+    id: String,
+}
+impl PendingConflict {
+    fn new(state: &Shared) -> Result<(Self, oneshot::Receiver<Vec<String>>)> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let (sender, receiver) = oneshot::channel();
+        state.prompts.lock().map_err(|_| anyhow!("Prompt lock"))?.insert(id.clone(), sender);
+        Ok((Self { state: state.clone(), id }, receiver))
+    }
+}
+impl Drop for PendingConflict {
+    fn drop(&mut self) {
+        if let Ok(mut prompts) = self.state.prompts.lock() {
+            prompts.remove(&self.id);
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Mode {
@@ -25,6 +45,7 @@ pub struct Control {
     mode: watch::Sender<Mode>,
     pause_generation: AtomicU64,
     observed_generation: AtomicU64,
+    skipped: AtomicU64,
     vpns: Mutex<Vec<crate::vpn_lifecycle::Lease>>,
 }
 impl Default for Control {
@@ -33,11 +54,44 @@ impl Default for Control {
             mode: watch::channel(Mode::Running).0,
             pause_generation: AtomicU64::new(0),
             observed_generation: AtomicU64::new(0),
+            skipped: AtomicU64::new(0),
             vpns: Mutex::new(Vec::new()),
         }
     }
 }
 impl Control {
+    pub async fn confirm_overwrite(
+        &self,
+        app: &AppHandle,
+        state: &Shared,
+        transfer_id: &str,
+        source: &crate::files::Endpoint,
+        dest: &crate::files::Endpoint,
+    ) -> Result<bool> {
+        let (pending, receiver) = PendingConflict::new(state)?;
+        app.emit("transfer-conflict", serde_json::json!({
+            "id": pending.id, "transferId": transfer_id, "source": source, "dest": dest,
+        }))?;
+        self.resolve_conflict(pending, receiver).await
+    }
+    async fn resolve_conflict(&self, _pending: PendingConflict, receiver: oneshot::Receiver<Vec<String>>) -> Result<bool> {
+        let answers = self.wait(
+            async { receiver.await.map_err(|_| anyhow!("Transfer cancelled: confirmation closed")) },
+            Duration::from_secs(120),
+            "Transfer cancelled: overwrite confirmation timed out",
+        ).await?;
+        match answers.as_slice() {
+            [answer] if answer == "replace" => Ok(true),
+            [answer] if answer == "skip" => {
+                self.skipped.fetch_add(1, Ordering::SeqCst);
+                Ok(false)
+            }
+            _ => anyhow::bail!("Transfer cancelled: overwrite not confirmed"),
+        }
+    }
+    pub fn skipped(&self) -> u64 {
+        self.skipped.load(Ordering::SeqCst)
+    }
     pub(crate) fn bind_vpns(&self, vpns: Vec<crate::vpn_lifecycle::Lease>) -> Result<Vec<crate::vpn_lifecycle::Registration>> {
         let registrations = vpns.iter().map(|lease|lease.register()).collect::<Result<Vec<_>>>()?;
         *self.vpns.lock().map_err(|_|anyhow!("Transfer VPN lock"))? = vpns;
@@ -80,8 +134,19 @@ impl Control {
     where
         E: Into<anyhow::Error>,
     {
+        self.wait(future, Duration::from_secs(30), "Transfer made no I/O progress for 30 seconds").await
+    }
+    async fn wait<T, E>(
+        &self,
+        future: impl Future<Output = std::result::Result<T, E>>,
+        timeout: Duration,
+        timeout_error: &str,
+    ) -> Result<T>
+    where
+        E: Into<anyhow::Error>,
+    {
         let mut rx = self.mode.subscribe();
-        let task = tokio::time::timeout(Duration::from_secs(30), future);
+        let task = tokio::time::timeout(timeout, future);
         tokio::pin!(task);
         loop {
             self.check_vpns()?;
@@ -90,7 +155,7 @@ impl Control {
                 "Transfer cancelled"
             );
             tokio::select! {
-                result=&mut task => return result.map_err(|_|anyhow!("Transfer made no I/O progress for 30 seconds"))?.map_err(Into::into),
+                result=&mut task => return result.map_err(|_|anyhow!("{timeout_error}"))?.map_err(Into::into),
                 change=rx.changed()=>{change?;}
                 _=self.vpn_cancelled()=>return Err(anyhow!("Transfer cancelled: required VPN disconnected")),
             }
@@ -216,6 +281,60 @@ pub fn finish(app: &AppHandle, state: &Shared, id: &str, result: &Result<u64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn overwrite_answers_are_per_file_and_fail_closed() {
+        for (answers, expected) in [
+            (vec!["replace"], Some(true)),
+            (vec!["skip"], Some(false)),
+            (vec!["cancel"], None),
+            (vec![], None),
+            (vec!["replace", "skip"], None),
+            (vec!["unknown"], None),
+        ] {
+            let state = Shared::default();
+            let control = Control::default();
+            let (pending, receiver) = PendingConflict::new(&state).unwrap();
+            state.prompts.lock().unwrap().remove(&pending.id).unwrap()
+                .send(answers.into_iter().map(String::from).collect()).unwrap();
+            let result = control.resolve_conflict(pending, receiver).await;
+            assert_eq!(result.ok(), expected);
+            assert_eq!(control.skipped(), u64::from(expected == Some(false)));
+            assert!(state.prompts.lock().unwrap().is_empty());
+        }
+    }
+    #[tokio::test]
+    async fn overwrite_cancel_and_dropped_wait_remove_only_their_prompt() {
+        let state = Shared::default();
+        let control = Arc::new(Control::default());
+        state.transfers.lock().unwrap().insert("test".into(), control.clone());
+        let (unrelated, _unrelated_receiver) = PendingConflict::new(&state).unwrap();
+        let (pending, receiver) = PendingConflict::new(&state).unwrap();
+        let id = pending.id.clone();
+        let worker = control.clone();
+        let task = tokio::spawn(async move { worker.resolve_conflict(pending, receiver).await });
+        tokio::task::yield_now().await;
+        cancel_all(&state);
+        assert!(tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap().is_err());
+        assert!(!state.prompts.lock().unwrap().contains_key(&id));
+        assert!(state.prompts.lock().unwrap().contains_key(&unrelated.id));
+        let (pending, receiver) = PendingConflict::new(&state).unwrap();
+        let id = pending.id.clone();
+        assert!(tokio::time::timeout(Duration::from_millis(10), Control::default().resolve_conflict(pending, receiver)).await.is_err());
+        assert!(!state.prompts.lock().unwrap().contains_key(&id));
+        drop(unrelated);
+        assert!(state.prompts.lock().unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn cleared_prompts_and_deadlines_cancel_without_approval() {
+        let state = Shared::default();
+        let control = Control::default();
+        let (pending, receiver) = PendingConflict::new(&state).unwrap();
+        state.prompts.lock().unwrap().clear();
+        assert!(control.resolve_conflict(pending, receiver).await.unwrap_err().to_string().contains("Transfer cancelled"));
+        let error = control.wait(std::future::pending::<Result<()>>(), Duration::ZERO, "Transfer cancelled: overwrite confirmation timed out").await.unwrap_err();
+        assert!(error.to_string().contains("overwrite confirmation timed out"));
+        assert_eq!(control.skipped(), 0);
+    }
     #[tokio::test]
     async fn vpn_loss_cancels_paused_transfer_and_waits_for_cleanup() {
         let state = Shared::default();

@@ -1,5 +1,5 @@
 import { tr } from "./i18n";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
   X,
   Server,
@@ -17,6 +17,7 @@ import {
 import { Field, Select, TextArea, Check, Busy } from "./components";
 import { call, chooseFile, errorText } from "./api";
 import type { Entity } from "./types";
+import { containedRecords } from "./recordActions";
 const titles: Record<string, string> = {
   host: "Host",
   group: "Group",
@@ -49,9 +50,11 @@ export default function Editor({
   const [serialPorts, setSerialPorts] = useState<string[]>([]);
   const [installHost, setInstallHost] = useState("");
   const update = (k: string, v: any) => setData((d) => ({ ...d, [k]: v }));
-  const groups = records.filter(
-    (r) => r.kind === "group" && r.id !== record.id,
+  const excluded = useMemo(
+    () => new Set(record.kind === "group" ? containedRecords(records, [record.id]).map((r) => r.id) : []),
+    [records, record.id, record.kind],
   );
+  const groups = records.filter((r) => r.kind === "group" && !excluded.has(r.id));
   const hosts = records.filter((r) => r.kind === "host" && r.id !== record.id);
   const credentials = records.filter((r) => r.kind === "credential");
   const isHost = record.kind === "host",
@@ -158,7 +161,7 @@ export default function Editor({
                     value={data.groupId ?? ""}
                     onChange={(v) => update("groupId", v)}
                     options={[
-                      { value: "", label: tr("No group") },
+                      { value: "", label: tr(isGroup ? "Root directory" : "No group") },
                       ...groups.map((r) => ({
                         value: r.id,
                         label: r.data.label,
