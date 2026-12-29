@@ -148,7 +148,7 @@ mod fixture {
         let payload = local.join("payload"); let download = local.join("download"); let upload = format!("{remote}/uploaded");
         let source = std::fs::read(&payload)?;
         for (from,to) in [(endpoint("local",payload.to_string_lossy()),endpoint(&sftp.to_string(),upload.clone())),(endpoint(&sftp.to_string(),upload),endpoint("local",download.to_string_lossy()))] {
-            ensure!(commands::file_transfer(app.clone(),app.state(),Uuid::new_v4().to_string(),from,to,false).await.map_err(anyhow::Error::msg)? == source.len() as u64,"Transfer size mismatch");
+            ensure!(commands::file_transfer(app.clone(),app.state(),Uuid::new_v4().to_string(),from,to,false,None).await.map_err(anyhow::Error::msg)? == source.len() as u64,"Transfer size mismatch");
         }
         ensure!(Sha256::digest(&source)==Sha256::digest(std::fs::read(&download)?),"SFTP roundtrip SHA256 mismatch");
         let transfer_id = Uuid::new_v4().to_string(); let paused = Arc::new(AtomicBool::new(false));
@@ -161,7 +161,7 @@ mod fixture {
         });
         let target = local.join("preserved"); std::fs::write(&target,b"preserve-existing-target")?;
         let task_app=app.clone(); let target_path=target.to_string_lossy().into_owned();
-        let task=tokio::spawn(async move {commands::file_transfer(task_app.clone(),task_app.state(),transfer_id,endpoint(&sftp.to_string(),format!("{remote}/large")),endpoint("local",target_path),true).await});
+        let task=tokio::spawn(async move {commands::file_transfer(task_app.clone(),task_app.state(),transfer_id,endpoint(&sftp.to_string(),format!("{remote}/large")),endpoint("local",target_path),true,None).await});
         until(||paused.load(Ordering::SeqCst),"nonempty transfer paused before commit").await?;
         let sessions = vpn::vpn_sessions(app.clone(),app.state()).map_err(anyhow::Error::msg)?;
         let session = sessions.iter().find(|v|v["state"]=="connected").context("Actual native VPN session")?;
