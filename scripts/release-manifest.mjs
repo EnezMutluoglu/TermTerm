@@ -6,7 +6,7 @@ import {releaseAssets} from './release-assets.mjs';
 // The reviewed 0.4.3 overlay has separate desktop/source receipts and a 0.4.2 service.
 export function verifyReleaseManifest(dir, version) {
   const need = (ok, message) => { if (!ok) throw Error(message); };
-  need(['0.4.3', '0.4.4', '0.4.5'].includes(version), 'Candidate manifest is only defined for 0.4.3/0.4.4/0.4.5');
+  need(['0.4.3', '0.4.4', '0.4.5', '0.4.6'].includes(version), 'Candidate manifest is only defined for 0.4.3/0.4.4/0.4.5/0.4.6');
   const {required} = releaseAssets(version);
   const files = required.filter(name => name !== 'RELEASE-MANIFEST.json');
   const allowed = new Set([...required, 'latest.json', 'SHA256SUMS.txt']);
@@ -26,7 +26,7 @@ export function verifyReleaseManifest(dir, version) {
     need(item.bytes === bytes.length && item.sha256 === crypto.createHash('sha256').update(bytes).digest('hex'), `Release asset hash mismatch: ${name}`);
   }
   const hash = name => manifest.assets[name].sha256;
-  if (['0.4.4', '0.4.5'].includes(version)) {
+  if (['0.4.4', '0.4.5', '0.4.6'].includes(version)) {
     need(manifest.teamRelease?.version === '0.4.3' && manifest.teamRelease.unchanged === true, 'Patch must reference the unchanged 0.4.3 Team release');
     const windows = read('WINDOWS-PACKAGE-RECEIPT.json'), linux = read('LINUX-PACKAGE-RECEIPT.json');
     for (const receipt of [windows, linux]) need(receipt.version === version && receipt.identity === 'local.termterm.desktop', 'Patch desktop version/identity mismatch');
@@ -53,6 +53,12 @@ export function verifyReleaseManifest(dir, version) {
       need(evidence.releaseBrokerSha256 === windows.brokerSha256 && /^[a-f0-9]{64}$/.test(evidence.testedBrokerSha256) && evidence.testedHelperSha256 === windows.openVpnHelperSha256 && /^[a-f0-9]{64}$/.test(evidence.testedHelperSha256), '0.4.5 native binary evidence mismatch');
       need(['same-source-isolated-development-build', 'exact-release-candidate'].includes(evidence.nativeBinaryRelationship) && evidence.nativeSourceMatchesPackagedSource === true && Array.isArray(evidence.testRuns) && evidence.testRuns.length > 0 && evidence.testRuns.every(run => typeof run === 'string' && run.trim()), '0.4.5 native source/test relationship required');
       if (evidence.nativeBinaryRelationship === 'exact-release-candidate') need(evidence.testedBrokerSha256 === windows.brokerSha256, 'Exact candidate native test binary differs');
+    } else if (version === '0.4.6') {
+      need(['sftpUploadUi','perFileOverwriteConfirmation','groupRootMove','nativeSftpDataPath'].every(key => acceptance.windows[key] === true) && acceptance.linux.packageIntegrity === true && acceptance.linux.servicePairing === true, 'Actual 0.4.6 SFTP/group and package pairing acceptance required');
+      const evidence = acceptance.windows;
+      need(acceptance.sourceSha256 === windows.sourceZipSha256 && acceptance.sourceSha256 === linux.sourceSha256 && evidence.releaseClientSha256 === windows.portableClientSha256 && /^[a-f0-9]{64}$/.test(evidence.testedClientSha256), '0.4.6 native binary/source evidence mismatch');
+      need(['same-source-isolated-development-build', 'exact-release-candidate'].includes(evidence.nativeBinaryRelationship) && evidence.nativeApplicationSourceMatchesPackagedSource === true && Array.isArray(evidence.testRuns) && evidence.testRuns.length > 0 && evidence.testRuns.every(run => typeof run === 'string' && run.trim()), '0.4.6 native application source/test relationship required');
+      if (evidence.nativeBinaryRelationship === 'exact-release-candidate') need(evidence.testedClientSha256 === windows.portableClientSha256, 'Exact candidate native test binary differs');
     } else {
       need(acceptance.windows.profileImport === true && acceptance.windows.nativeDataPath === true && acceptance.linux.profileImport === true && acceptance.linux.engineValidation === true, 'Actual Windows/Linux patch acceptance required');
     }

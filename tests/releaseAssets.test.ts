@@ -64,7 +64,7 @@ it('requires the exact 0.4.3 VPN source, broker, service and installer scope',()
   expect(()=>releaseAssets('0.4.3',{includeMacos:true})).toThrow('source only');
 });
 
-it.each(['0.4.4','0.4.5'])('limits the %s patch to signed Windows/Linux packages and their source and acceptance',version=>{
+it.each(['0.4.4','0.4.5','0.4.6'])('limits the %s patch to signed Windows/Linux packages and their source and acceptance',version=>{
   const plan=releaseAssets(version);
   expect(plan.platforms).toEqual({'windows-x86_64':`TermTerm_${version}_x64-setup.exe`,'linux-x86_64':`TermTerm_${version}_amd64.AppImage`});
   for(const name of Object.values(plan.platforms)) expect(plan.required).toContain(`${name}.sig`);

@@ -5,7 +5,7 @@ export function releaseAssets(version, {includeMacos = false} = {}) {
     'windows-x86_64': `TermTerm_${version}_x64-setup.exe`,
     'linux-x86_64': `TermTerm_${version}_amd64.AppImage`,
   };
-  if (['0.4.4', '0.4.5'].includes(version)) {
+  if (['0.4.4', '0.4.5', '0.4.6'].includes(version)) {
     if (includeMacos) throw Error(`${version} provides Windows and Linux packages only`);
     return {platforms, required: [
       ...Object.values(platforms).flatMap(name => [name, `${name}.sig`]),

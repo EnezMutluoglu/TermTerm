@@ -3,6 +3,7 @@
   "files": [
     ".env.vpn-dev",
     ".env.vpn-candidate",
+    "docs/PATCH_046_SFTP_GROUPS_TR.md",
     "docs/AUTHENTICATOR_TR.md",
     "docs/VPN_DEPENDENCIES_TR.md",
     "docs/VPN_RESUME_TR.md",

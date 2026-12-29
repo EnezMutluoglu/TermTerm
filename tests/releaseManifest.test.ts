@@ -81,6 +81,7 @@ function patchFixture(version = '0.4.4') {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'termterm-patch-'));dirs.push(dir);
   const names:string[]=releaseAssets(`${version}`).required.filter((name:string)=>name!=='RELEASE-MANIFEST.json');
   for(const name of names)fs.writeFileSync(path.join(dir,name),name);
+  if(version==='0.4.6')fs.copyFileSync(path.join(dir,`TermTerm-${version}-windows-source.zip`),path.join(dir,`TermTerm-${version}-linux-source.zip`));
   const hash=(name:string)=>crypto.createHash('sha256').update(fs.readFileSync(path.join(dir,name))).digest('hex');
   const write=(name:string,value:unknown)=>fs.writeFileSync(path.join(dir,name),JSON.stringify(value));
   const desktop={version,identity:'local.termterm.desktop'};
@@ -102,12 +103,19 @@ function patchFixture(version = '0.4.4') {
     Object.assign(acceptance.linux,{packageIntegrity:true,servicePairing:true});
     write('PATCH-ACCEPTANCE.json',acceptance);
   }
+  if(version==='0.4.6') {
+    const acceptance=JSON.parse(fs.readFileSync(path.join(dir,'PATCH-ACCEPTANCE.json'),'utf8'));
+    acceptance.sourceSha256=hash(`TermTerm-${version}-windows-source.zip`);
+    Object.assign(acceptance.windows,{sftpUploadUi:true,perFileOverwriteConfirmation:true,groupRootMove:true,nativeSftpDataPath:true,releaseClientSha256:'2'.repeat(64),testedClientSha256:'7'.repeat(64),nativeBinaryRelationship:'same-source-isolated-development-build',nativeApplicationSourceMatchesPackagedSource:true,testRuns:['disposable-sftp-lab']});
+    Object.assign(acceptance.linux,{packageIntegrity:true,servicePairing:true});
+    write('PATCH-ACCEPTANCE.json',acceptance);
+  }
   const seal=()=>write('RELEASE-MANIFEST.json',{formatVersion:1,version,teamRelease:{version:'0.4.3',unchanged:true},teamCompatibility:{serviceVersion:'0.4.2',apiVersion:1,schemaVersion:66,minimumClientVersion:'0.4.1',clientVersions:['0.4.1','0.4.2','0.4.3']},assets:Object.fromEntries(names.map(name=>[name,{sha256:hash(name),bytes:fs.statSync(path.join(dir,name)).size}]))});
   const change=(name:string,edit:(value:any)=>void)=>{const value=JSON.parse(fs.readFileSync(path.join(dir,name),'utf8'));edit(value);write(name,value);};
   seal();return {dir,seal,change};
 }
 
-it.each(['0.4.4','0.4.5'])('accepts a bound %s desktop patch while retaining the unchanged 0.4.3 Team contract',version=>{
+it.each(['0.4.4','0.4.5','0.4.6'])('accepts a bound %s desktop patch while retaining the unchanged 0.4.3 Team contract',version=>{
   expect(verifyReleaseManifest(patchFixture(version).dir,version).version).toBe(version);
 });
 it.each(['windows-untested','linux-untested','import','data-path','engine','acceptance-hash','broker','source','identity','installer','manifest-binding','team'])('rejects a resealed patch %s mismatch',kind=>{
@@ -159,4 +167,32 @@ it.each(['broker','helper','relationship','runs','exact-candidate'])('rejects a 
   });
   seal();
   expect(()=>verifyReleaseManifest(dir,'0.4.5')).toThrow();
+});
+
+it.each(['sftpUploadUi','perFileOverwriteConfirmation','groupRootMove','nativeSftpDataPath','packageIntegrity','servicePairing'])('rejects a resealed 0.4.6 %s evidence gap',field=>{
+  const {dir,seal,change}=patchFixture('0.4.6');
+  change('PATCH-ACCEPTANCE.json',m=>{delete m[['packageIntegrity','servicePairing'].includes(field)?'linux':'windows'][field];});
+  seal();
+  expect(()=>verifyReleaseManifest(dir,'0.4.6')).toThrow('acceptance');
+});
+
+it.each(['source','client','tested-client','relationship','runs','exact-candidate'])('rejects a resealed 0.4.6 native %s mismatch',kind=>{
+  const {dir,seal,change}=patchFixture('0.4.6');
+  change('PATCH-ACCEPTANCE.json',m=>{
+    if(kind==='source')m.sourceSha256='0'.repeat(64);
+    if(kind==='client')m.windows.releaseClientSha256='0'.repeat(64);
+    if(kind==='tested-client')m.windows.testedClientSha256=null;
+    if(kind==='relationship')m.windows.nativeApplicationSourceMatchesPackagedSource=false;
+    if(kind==='runs')m.windows.testRuns=[];
+    if(kind==='exact-candidate')m.windows.nativeBinaryRelationship='exact-release-candidate';
+  });
+  seal();
+  expect(()=>verifyReleaseManifest(dir,'0.4.6')).toThrow();
+});
+
+it('retains exact approval and clean main gates for 0.4.6 before any feed write',()=>{
+  const script=path.resolve('scripts/publish-approved-release.mjs');
+  expect(()=>execFileSync(process.execPath,[script,'--approved-version','0.4.6'],{stdio:'pipe'})).toThrow('exact current commit');
+  const sha=execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim();
+  expect(()=>execFileSync(process.execPath,[script,'--approved-version','0.4.6','--approved-commit',sha],{stdio:'pipe'})).toThrow('clean owner-approved main');
 });
